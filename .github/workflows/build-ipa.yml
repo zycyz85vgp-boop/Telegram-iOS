@@ -1,0 +1,61 @@
+name: Build IPA
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Select Xcode
+        run: |
+          XCODE=$(python3 -c 'import json;print(json.load(open("versions.json"))["xcode"])')
+          APP="/Applications/Xcode_$XCODE.app"
+          if [ ! -d "$APP" ]; then
+            echo "Xcode $XCODE is not on this runner. Installed:"
+            ls /Applications | grep Xcode
+            exit 1
+          fi
+          sudo xcode-select -s "$APP/Contents/Developer"
+
+      - name: Write build configuration
+        env:
+          API_ID: ${{ secrets.TELEGRAM_API_ID }}
+          API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          api_id, api_hash = os.environ["API_ID"], os.environ["API_HASH"]
+          if not api_id or not api_hash:
+              raise SystemExit("Set TELEGRAM_API_ID and TELEGRAM_API_HASH secrets")
+          with open("build-system/appstore-configuration.json") as f:
+              config = json.load(f)
+          config.update(api_id=api_id, api_hash=api_hash)
+          with open(os.path.join(os.environ["RUNNER_TEMP"], "config.json"), "w") as f:
+              json.dump(config, f)
+          PY
+
+      - name: Build
+        run: |
+          python3 build-system/Make/ImportCertificates.py --path build-system/fake-codesigning/certs
+          python3 -u build-system/Make/Make.py \
+            --cacheDir="$HOME/telegram-bazel-cache" \
+            build \
+            --configurationPath="$RUNNER_TEMP/config.json" \
+            --codesigningInformationPath=build-system/fake-codesigning \
+            --configuration=release_arm64 \
+            --buildNumber="$((100000 + GITHUB_RUN_NUMBER))"
+          mkdir -p artifacts
+          cp bazel-out/applebin_ios-ios_arm*-opt-ST-*/bin/Telegram/Telegram.ipa artifacts/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: telegram-ipa
+          path: artifacts/Telegram.ipa
+          if-no-files-found: error
